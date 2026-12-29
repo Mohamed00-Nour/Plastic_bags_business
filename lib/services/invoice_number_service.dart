@@ -17,13 +17,11 @@ enum InvoiceSequence {
 /// Thrown when the chosen number already belongs to another invoice/return.
 class DuplicateInvoiceNumberException implements Exception {
   final int number;
-  final int nextAvailable;
 
-  const DuplicateInvoiceNumberException(this.number, this.nextAvailable);
+  const DuplicateInvoiceNumberException(this.number);
 
   @override
-  String toString() =>
-      'Number #$number is already used. Next available: #$nextAvailable';
+  String toString() => 'Number #$number is already used.';
 }
 
 /// Numbers read inside a transaction, before any write.
@@ -45,9 +43,13 @@ class InvoiceNumberCheck {
 ///
 /// Every used number has a document `invoice_numbers/{prefix}_{n}`; creating
 /// it in the same transaction as the invoice makes duplicates impossible,
-/// even across devices. `counters/{sequence}.lastNumber` is the highest
-/// number used, so the suggestion continues after skipped numbers. Old
-/// timestamp numbers (INV-…, RET-…) are not part of the sequence.
+/// even across devices. Deleting an invoice replaces that document with a
+/// marker `invoice_numbers/{prefix}_deleted_{n}`: the number is never
+/// suggested again, but can still be typed in. Old timestamp numbers (INV-…,
+/// RET-…) are not part of the sequence.
+///
+/// `counters/{sequence}.lastNumber` is the highest number used. Only older
+/// app versions read it, for their suggestion.
 class InvoiceNumberService {
   final FirebaseFirestore _firestore;
 
@@ -75,15 +77,51 @@ class InvoiceNumberService {
       .collection('invoice_numbers')
       .doc('${s.reservationPrefix}_$number');
 
+  /// Shares the reservations' id prefix, so [suggestNext] reads both.
+  DocumentReference<Map<String, dynamic>> _deletedMarkerRef(
+    InvoiceSequence s,
+    int number,
+  ) => _firestore
+      .collection('invoice_numbers')
+      .doc('${s.reservationPrefix}_deleted_$number');
+
   static int _lastNumberFrom(DocumentSnapshot<Map<String, dynamic>> snap) {
     final data = snap.exists ? snap.data() : null;
     final raw = data == null ? null : data['lastNumber'];
     return raw is num ? raw.toInt() : 0;
   }
 
-  /// The number to pre-fill on a new invoice: highest used + 1.
+  /// The number to pre-fill on a new invoice: the smallest one never used.
+  /// After #1, #2 and #10 this is 3. Deleted numbers count as used.
+  ///
+  /// Always asks the server: a partly filled cache would show false gaps.
   Future<int> suggestNext(InvoiceSequence s) async {
-    return _lastNumberFrom(await _counterRef(s).get()) + 1;
+    final snapshot = await _firestore
+        .collection('invoice_numbers')
+        .where(
+          FieldPath.documentId,
+          isGreaterThanOrEqualTo: '${s.reservationPrefix}_',
+          // '`' is the character right after '_'.
+          isLessThan: '${s.reservationPrefix}`',
+        )
+        .get(const GetOptions(source: Source.server));
+    final used = {
+      for (final doc in snapshot.docs) (doc.data()['number'] as num?)?.toInt(),
+    };
+    var next = 1;
+    while (used.contains(next)) {
+      next++;
+    }
+    return next;
+  }
+
+  /// Like [suggestNext], or null if it can't be loaded (e.g. offline).
+  Future<int?> trySuggestNext(InvoiceSequence s) async {
+    try {
+      return await suggestNext(s);
+    } catch (_) {
+      return null;
+    }
   }
 
   /// Reads the counter and reservation. Call before any write in [t].
@@ -105,9 +143,7 @@ class InvoiceNumberService {
   /// Throws if the number is taken; otherwise reserves it and raises the
   /// counter when needed. Call after [check], in the same transaction.
   void reserve(Transaction t, InvoiceNumberCheck c, {required String docId}) {
-    if (c.taken) {
-      throw DuplicateInvoiceNumberException(c.number, c.lastNumber + 1);
-    }
+    if (c.taken) throw DuplicateInvoiceNumberException(c.number);
     t.set(reservationRef(c.sequence, c.number), {
       'number': c.number,
       'documentId': docId,
@@ -132,14 +168,13 @@ class InvoiceNumberService {
   }) async {
     if (parse(oldNumber) == newNumber) return null;
     final c = await check(t, s, newNumber);
-    if (c.taken) {
-      throw DuplicateInvoiceNumberException(c.number, c.lastNumber + 1);
-    }
+    if (c.taken) throw DuplicateInvoiceNumberException(c.number);
     return c;
   }
 
   /// Moves a document to its new number: reserves the new one and frees the
-  /// old one (if it was a serial number).
+  /// old one (if it was a serial number). Nothing was deleted, so the old
+  /// number can be suggested again.
   void renumber(
     Transaction t,
     InvoiceNumberCheck c, {
@@ -153,25 +188,13 @@ class InvoiceNumberService {
     }
   }
 
-  /// Reserves a number in its own transaction (for batch-based saves).
-  Future<void> reserveStandalone(
-    InvoiceSequence s,
-    int number, {
-    required String docId,
-  }) {
-    return _firestore.runTransaction((t) async {
-      final c = await check(t, s, number);
-      reserve(t, c, docId: docId);
+  /// Frees the number of a deleted document: it can be typed in again but is
+  /// never suggested. Call only if the document owns the reservation.
+  void releaseDeleted(Transaction t, InvoiceSequence s, int number) {
+    t.delete(reservationRef(s, number));
+    t.set(_deletedMarkerRef(s, number), {
+      'number': number,
+      'deletedAt': FieldValue.serverTimestamp(),
     });
-  }
-
-  /// Frees a number so it can be typed in again. Old-style numbers are
-  /// ignored. The counter is not lowered.
-  Future<void> release(InvoiceSequence s, String? invoiceNumber) async {
-    final number = parse(invoiceNumber);
-    if (number == null) return;
-    final batch = _firestore.batch();
-    batch.delete(reservationRef(s, number));
-    await batch.commit();
   }
 }

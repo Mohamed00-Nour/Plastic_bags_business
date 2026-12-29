@@ -37,6 +37,10 @@ class MemoryFirestore extends Fake implements FirebaseFirestore {
       _Collection(this, path);
 
   @override
+  Query<Map<String, dynamic>> collectionGroup(String collectionPath) =>
+      _CollectionGroup(this, collectionPath);
+
+  @override
   Future<T> runTransaction<T>(
     TransactionHandler<T> transactionHandler, {
     Duration timeout = const Duration(seconds: 30),
@@ -55,6 +59,21 @@ class MemoryFirestore extends Fake implements FirebaseFirestore {
   WriteBatch batch() => _Batch(this);
 }
 
+class _CollectionGroup extends Fake implements Query<Map<String, dynamic>> {
+  final MemoryFirestore store;
+  final String name;
+
+  _CollectionGroup(this.store, this.name);
+
+  @override
+  Future<QuerySnapshot<Map<String, dynamic>>> get([GetOptions? options]) async =>
+      _QuerySnapshot([
+        for (final entry in store.documents.entries)
+          if (entry.key.split('/').reversed.elementAt(1) == name)
+            _Snapshot(_Document(store, entry.key), Map.of(entry.value)),
+      ]);
+}
+
 class _Collection extends Fake
     implements CollectionReference<Map<String, dynamic>> {
   final MemoryFirestore store;
@@ -62,7 +81,27 @@ class _Collection extends Fake
   final String path;
   final Map<String, Object?> filters;
 
-  _Collection(this.store, this.path, [this.filters = const {}]);
+  /// Document id range: from (inclusive) and to (exclusive).
+  final (String, String)? idRange;
+
+  /// Field ranges, checked in [get].
+  final List<bool Function(Map<String, dynamic>)> ranges;
+
+  _Collection(
+    this.store,
+    this.path, [
+    this.filters = const {},
+    this.idRange,
+    this.ranges = const [],
+  ]);
+
+  // Order and limit don't matter to the tests.
+  @override
+  Query<Map<String, dynamic>> orderBy(Object field, {bool descending = false}) =>
+      this;
+
+  @override
+  Query<Map<String, dynamic>> limit(int limit) => this;
 
   @override
   DocumentReference<Map<String, dynamic>> doc([String? path]) =>
@@ -82,16 +121,49 @@ class _Collection extends Fake
     Iterable<Object?>? whereIn,
     Iterable<Object?>? whereNotIn,
     bool? isNull,
-  }) => _Collection(store, path, {...filters, field.toString(): isEqualTo});
+  }) {
+    if (field == FieldPath.documentId) {
+      return _Collection(store, path, filters, (
+        isGreaterThanOrEqualTo! as String,
+        isLessThan! as String,
+      ));
+    }
+    if (isGreaterThanOrEqualTo != null || isLessThan != null) {
+      return _Collection(store, path, filters, idRange, [
+        ...ranges,
+        (data) {
+          final value = data[field];
+          if (value is! Comparable) return false;
+          return (isGreaterThanOrEqualTo == null ||
+                  value.compareTo(isGreaterThanOrEqualTo) >= 0) &&
+              (isLessThan == null || value.compareTo(isLessThan) < 0);
+        },
+      ]);
+    }
+    return _Collection(
+      store,
+      path,
+      {...filters, field.toString(): isEqualTo},
+      idRange,
+      ranges,
+    );
+  }
 
   @override
   Future<QuerySnapshot<Map<String, dynamic>>> get([GetOptions? options]) async {
+    final range = idRange;
     final docs = store.documents.entries.where((entry) {
+      final id = entry.key.split('/').last;
+      if (range != null &&
+          (id.compareTo(range.$1) < 0 || id.compareTo(range.$2) >= 0)) {
+        return false;
+      }
       return entry.key.startsWith('$path/') &&
           entry.key.split('/').length == path.split('/').length + 1 &&
           filters.entries.every(
             (filter) => entry.value[filter.key] == filter.value,
-          );
+          ) &&
+          ranges.every((matches) => matches(entry.value));
     });
     return _QuerySnapshot([
       for (final entry in docs)
@@ -166,6 +238,9 @@ class _QuerySnapshot extends Fake
   final List<QueryDocumentSnapshot<Map<String, dynamic>>> docs;
 
   _QuerySnapshot(this.docs);
+
+  @override
+  int get size => docs.length;
 }
 
 class _Transaction extends Fake implements Transaction {

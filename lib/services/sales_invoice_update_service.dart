@@ -529,12 +529,16 @@ class SalesInvoiceUpdateService {
       if (onSuccess != null) onSuccess();
       return true;
     } on DuplicateInvoiceNumberException catch (e) {
+      final next = await InvoiceNumberService(
+        firestore: database,
+      ).trySuggestNext(InvoiceSequence.salesInvoice);
       if (context.mounted) {
         Navigator.of(context, rootNavigator: true).pop();
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             content: Text(
-              'رقم الفاتورة #${e.number} مستخدم بالفعل. أول رقم متاح: #${e.nextAvailable}',
+              'رقم الفاتورة #${e.number} مستخدم بالفعل.'
+              '${next == null ? '' : ' الرقم المتاح التالي: #$next'}',
             ),
             backgroundColor: Colors.red,
           ),

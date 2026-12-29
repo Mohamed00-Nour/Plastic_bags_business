@@ -17,16 +17,14 @@ void main() {
     'total': qty * price,
   };
 
-  /// Saves a return of 3 bags worth 30 with no refund. The fake store can't
-  /// apply FieldValue.increment, so the balance and stock the real save would
-  /// produce are written as plain numbers afterwards.
+  /// Saves a return of 3 bags worth 30 with no refund.
   setUp(() async {
     store = MemoryFirestore();
     store.documents['clients/client-1'] = {'name': 'Client', 'balance': 0.0};
     store.documents['products/p1'] = {'name': 'Bag', 'stockQuantity': 10.0};
     store.documents['products/p2'] = {'name': 'Box', 'stockQuantity': 20.0};
     service = ClientInvoiceBalanceSyncService(firestore: store);
-    returnId = await service.processSalesReturn(
+    final result = await service.processSalesReturn(
       clientId: 'client-1',
       clientName: 'Client',
       returnNumber: '7',
@@ -37,8 +35,7 @@ void main() {
       refundAmount: 0,
       returnDate: DateTime(2026, 11, 1),
     );
-    store.documents['clients/client-1']!['balance'] = -30.0;
-    store.documents['products/p1']!['stockQuantity'] = 13.0;
+    returnId = result.invoiceId;
   });
 
   Future<void> edit(

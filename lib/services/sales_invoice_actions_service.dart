@@ -108,12 +108,14 @@ class SalesInvoiceActionsService {
           .collection('sales_invoices')
           .doc(invoiceId);
       final serialNumber = InvoiceNumberService.parse(invoiceNumber);
+      final numberService = InvoiceNumberService(firestore: firestore);
       final numberReservationRef =
           serialNumber == null
               ? null
-              : InvoiceNumberService(
-                firestore: firestore,
-              ).reservationRef(InvoiceSequence.salesInvoice, serialNumber);
+              : numberService.reservationRef(
+                InvoiceSequence.salesInvoice,
+                serialNumber,
+              );
 
       // Execute Atomic Transaction: ALL READS FIRST, THEN ALL WRITES
       await firestore.runTransaction((transaction) async {
@@ -223,11 +225,15 @@ class SalesInvoiceActionsService {
         // C. Delete Root Invoice Document
         transaction.delete(rootInvoiceRef);
 
-        // Free the serial number so it can be typed in again.
+        // Free the serial number: it can be typed in again, not suggested.
         if (reservationSnap != null &&
             reservationSnap.exists &&
             reservationSnap.data()?['documentId'] == invoiceId) {
-          transaction.delete(numberReservationRef!);
+          numberService.releaseDeleted(
+            transaction,
+            InvoiceSequence.salesInvoice,
+            serialNumber!,
+          );
         }
 
         // D. Delete Client Sub-document Invoice (if exists)
@@ -466,12 +472,14 @@ class SalesInvoiceActionsService {
       final netCredit = returnTotal - refund;
 
       final serialNumber = InvoiceNumberService.parse(returnNumber);
+      final numberService = InvoiceNumberService(firestore: firestore);
       final reservationRef =
           serialNumber == null
               ? null
-              : InvoiceNumberService(
-                firestore: firestore,
-              ).reservationRef(InvoiceSequence.salesReturn, serialNumber);
+              : numberService.reservationRef(
+                InvoiceSequence.salesReturn,
+                serialNumber,
+              );
 
       await firestore.runTransaction((transaction) async {
         // --- ALL READS ---
@@ -551,7 +559,11 @@ class SalesInvoiceActionsService {
         if (reservationSnap != null &&
             reservationSnap.exists &&
             reservationSnap.data()?['documentId'] == returnId) {
-          transaction.delete(reservationRef!);
+          numberService.releaseDeleted(
+            transaction,
+            InvoiceSequence.salesReturn,
+            serialNumber!,
+          );
         }
       });
 

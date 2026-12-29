@@ -8,7 +8,7 @@ import 'package:printing/printing.dart';
 import 'package:url_launcher/url_launcher.dart';
 import '../core/theme/app_theme.dart';
 import '../core/utils/quantity_formatter.dart';
-import '../core/utils/client_balance.dart';
+import '../core/utils/sales_document.dart';
 import 'sales_invoice_image_service.dart';
 import 'whatsapp_share_channel.dart';
 
@@ -102,7 +102,8 @@ class WhatsappInvoiceShareService {
     Map<String, dynamic> invoiceData, {
     bool isSalesInvoice = true,
   }) {
-    final invoiceNumber = invoiceData['invoiceNumber']?.toString() ?? 'INV-000';
+    final document = SalesDocument(invoiceData);
+    final invoiceNumber = document.number;
     final partyName =
         invoiceData['clientName']?.toString() ??
         invoiceData['supplierName']?.toString() ??
@@ -164,7 +165,7 @@ class WhatsappInvoiceShareService {
 
     final invoiceHeader =
         isSalesInvoice
-            ? "🧾 *فاتورة رقم #$invoiceNumber*"
+            ? "🧾 *${document.isReturn ? document.title : 'فاتورة'} رقم #$invoiceNumber*"
             : "🧾 *فاتورة مشتريات رقم #$invoiceNumber*";
 
     final partyHeader =
@@ -177,7 +178,7 @@ class WhatsappInvoiceShareService {
 
     final balanceFooter =
         isSalesInvoice
-            ? "💰 *${totalDueBalance < 0 ? ClientBalance.label(totalDueBalance, isArabic: true) : 'رصيد العميل بعد الفاتورة'}:* \$${totalDueBalance.toStringAsFixed(2)}"
+            ? "💰 *${document.balanceAfterLabel(totalDueBalance)}:* \$${totalDueBalance.toStringAsFixed(2)}"
             : "💰 *الرصيد الحالي للمورد:* \$${totalDueBalance.toStringAsFixed(2)}";
 
     final rawFees =
@@ -215,14 +216,14 @@ class WhatsappInvoiceShareService {
         "${itemsSummary.isEmpty ? '• لا يوجد أصناف' : itemsSummary}\n"
         "🔢 *إجمالي الكمية:* ${formatQuantity(totalQuantity)}\n"
         "----------------------------------\n"
-        "$previousBalanceLine\n"
-        "💵 *إجمالي الفاتورة:* \$${totalAmount.toStringAsFixed(2)}\n"
+        "${document.hasBalance ? '$previousBalanceLine\n' : ''}"
+        "💵 *${document.totalLabel}:* \$${totalAmount.toStringAsFixed(2)}\n"
         "${feesSummary.isNotEmpty ? '$feesSummary\n' : ''}"
         "${discount > 0 ? '🏷️ *الخصم:* \$${discount.toStringAsFixed(2)}\n' : ''}"
-        "💳 *المدفوع:* \$${paidAmount.toStringAsFixed(2)}\n"
-        "📌 *${isSalesInvoice ? ClientBalance.invoiceChangeLabel(remainingAmount, isArabic: true) : 'المتبقي من الفاتورة'}:* \$${remainingAmount.abs().toStringAsFixed(2)}\n"
+        "💳 *${document.paidLabel}:* \$${paidAmount.toStringAsFixed(2)}\n"
+        "📌 *${isSalesInvoice ? document.remainingLabel(remainingAmount) : 'المتبقي من الفاتورة'}:* \$${remainingAmount.abs().toStringAsFixed(2)}\n"
         "----------------------------------\n"
-        "$balanceFooter\n\n"
+        "${document.hasBalance ? '$balanceFooter\n\n' : ''}"
         "شكراً لتعاملكم معنا! ✨\n\n"
         "برمجة شركة easy app\n"
         "01126697513";

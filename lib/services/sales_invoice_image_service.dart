@@ -6,7 +6,8 @@ import 'package:path_provider/path_provider.dart';
 import 'package:printing/printing.dart';
 import 'package:screenshot/screenshot.dart';
 import '../core/utils/quantity_formatter.dart';
-import '../core/utils/client_balance.dart';
+import '../core/utils/sales_document.dart';
+import 'client_invoice_balance_sync_service.dart';
 
 /// Offstage Image Generator for paged Invoice Receipts using ScreenshotController.
 class SalesInvoiceImageService {
@@ -124,7 +125,8 @@ class InvoiceReceiptCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final invoiceNumber = invoiceData['invoiceNumber']?.toString() ?? 'INV-000';
+    final document = SalesDocument(invoiceData);
+    final invoiceNumber = document.number;
     final partyName =
         invoiceData['clientName']?.toString() ??
         invoiceData['supplierName']?.toString() ??
@@ -160,7 +162,11 @@ class InvoiceReceiptCard extends StatelessWidget {
                 (prevBalance + remainingAmount))
             .toDouble();
 
-    final dateStr = DateFormat('yyyy/MM/dd HH:mm').format(DateTime.now());
+    final dateStr = DateFormat('yyyy/MM/dd HH:mm').format(
+      ClientInvoiceBalanceSyncService.parseInvoiceDate(
+        invoiceData['date'] ?? invoiceData['createdAt'],
+      ),
+    );
 
     return Container(
       width: 500,
@@ -179,7 +185,7 @@ class InvoiceReceiptCard extends StatelessWidget {
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
               Text(
-                isSalesInvoice ? 'فاتورة مبيعات' : 'فاتورة شراء',
+                isSalesInvoice ? document.title : 'فاتورة شراء',
                 style: const TextStyle(
                   fontSize: 22,
                   fontWeight: FontWeight.bold,
@@ -433,39 +439,39 @@ class InvoiceReceiptCard extends StatelessWidget {
               color: const Color(0xFF38BDF8),
             ),
             _buildSummaryRow(
-              'إجمالي الفاتورة:',
+              '${document.totalLabel}:',
               '\$${totalAmount.toStringAsFixed(2)}',
               isBold: true,
             ),
             _buildSummaryRow(
-              'المدفوع:',
+              '${document.paidLabel}:',
               '\$${paidAmount.toStringAsFixed(2)}',
               color: const Color(0xFF4ADE80),
             ),
             _buildSummaryRow(
               isSalesInvoice
-                  ? '${ClientBalance.invoiceChangeLabel(remainingAmount, isArabic: true)}:'
+                  ? '${document.remainingLabel(remainingAmount)}:'
                   : 'المتبقي من الفاتورة:',
               '\$${remainingAmount.abs().toStringAsFixed(2)}',
-              color: remainingAmount < 0
+              color: document.remainingIsCredit(remainingAmount)
                   ? const Color(0xFF4ADE80)
                   : const Color(0xFFF87171),
             ),
-            _buildSummaryRow(
-              isSalesInvoice ? 'رصيد العميل السابق:' : 'رصيد المورد السابق:',
-              '\$${prevBalance.toStringAsFixed(2)}',
-              color: const Color(0xFFFBBF24),
-            ),
-            _buildSummaryRow(
-              isSalesInvoice
-                  ? (totalDueBalance < 0
-                      ? '${ClientBalance.label(totalDueBalance, isArabic: true)}:'
-                      : 'رصيد العميل بعد الفاتورة:')
-                  : 'الرصيد الحالي للمورد:',
-              '\$${totalDueBalance.toStringAsFixed(2)}',
-              isBold: true,
-              color: const Color(0xFF38BDF8),
-            ),
+            if (document.hasBalance) ...[
+              _buildSummaryRow(
+                isSalesInvoice ? 'رصيد العميل السابق:' : 'رصيد المورد السابق:',
+                '\$${prevBalance.toStringAsFixed(2)}',
+                color: const Color(0xFFFBBF24),
+              ),
+              _buildSummaryRow(
+                isSalesInvoice
+                    ? '${document.balanceAfterLabel(totalDueBalance)}:'
+                    : 'الرصيد الحالي للمورد:',
+                '\$${totalDueBalance.toStringAsFixed(2)}',
+                isBold: true,
+                color: const Color(0xFF38BDF8),
+              ),
+            ],
           ],
 
           const SizedBox(height: 18),

@@ -3,9 +3,9 @@ import 'package:flutter/material.dart';
 import 'package:intl/intl.dart' hide TextDirection;
 import 'package:printing/printing.dart';
 import '../core/theme/app_theme.dart';
-import '../core/utils/client_balance.dart';
 import '../core/utils/invoice_search.dart';
 import '../core/utils/quantity_formatter.dart';
+import '../core/utils/sales_document.dart';
 import '../services/client_invoice_balance_sync_service.dart';
 import '../services/client_statement_pdf_service.dart';
 import '../services/sales_invoice_actions_service.dart';
@@ -388,7 +388,14 @@ class _ClientDetailsPageState extends State<ClientDetailsPage>
       stream:
           _firestore
               .collection(collectionName)
-              .where('clientName', isEqualTo: clientName)
+              // By id: a renamed client keeps its invoices and returns.
+              .where(
+                _effectiveClientId.isNotEmpty ? 'clientId' : 'clientName',
+                isEqualTo:
+                    _effectiveClientId.isNotEmpty
+                        ? _effectiveClientId
+                        : clientName,
+              )
               .snapshots(),
       builder: (context, snapshot) {
         if (snapshot.connectionState == ConnectionState.waiting) {
@@ -445,7 +452,8 @@ class _ClientDetailsPageState extends State<ClientDetailsPage>
     required Map<String, dynamic> invoice,
     required bool isSales,
   }) {
-    final invoiceNumber = invoice['invoiceNumber']?.toString() ?? 'INV-000';
+    final document = SalesDocument(invoice);
+    final invoiceNumber = document.number;
     final totalAmount = (invoice['totalAmount'] ?? 0.0).toDouble();
     final paidAmount = (invoice['paidAmount'] ?? 0.0).toDouble();
     final remainingAmount =
@@ -464,13 +472,23 @@ class _ClientDetailsPageState extends State<ClientDetailsPage>
         (invoice['additionalFeeAmount'] ?? 0.0).toDouble();
     final paymentMethod = invoice['paymentMethod']?.toString() ?? 'نقدي';
 
-    final rawDate = invoice['createdAt'] ?? invoice['date'];
+    final rawDate = invoice['date'] ?? invoice['createdAt'];
     DateTime date = DateTime.now();
     if (rawDate is Timestamp) date = rawDate.toDate();
 
     Color statusColor;
     String statusText;
-    if (remainingAmount <= 0) {
+    if (!isSales) {
+      // A return never leaves the client owing money.
+      statusColor = AppTheme.successColor;
+      if (paidAmount <= 0) {
+        statusText = 'خُصم من رصيد العميل';
+      } else if (remainingAmount <= 0) {
+        statusText = 'مسترد نقداً';
+      } else {
+        statusText = 'مسترد نقداً جزئياً';
+      }
+    } else if (remainingAmount <= 0) {
       statusColor = AppTheme.successColor;
       statusText = 'مدفوع بالكامل';
     } else if (paidAmount > 0) {
@@ -525,7 +543,9 @@ class _ClientDetailsPageState extends State<ClientDetailsPage>
           ],
         ),
         subtitle: Text(
-          '${_dateFormat.format(date)} • $paymentMethod',
+          isSales
+              ? '${_dateFormat.format(date)} • $paymentMethod'
+              : _dateFormat.format(date),
           style: const TextStyle(fontSize: 12, color: Colors.grey),
         ),
         trailing: Column(
@@ -538,10 +558,11 @@ class _ClientDetailsPageState extends State<ClientDetailsPage>
             ),
             if (remainingAmount > 0)
               Text(
-                'متبقي: \$${remainingAmount.toStringAsFixed(2)}',
-                style: const TextStyle(
+                '${isSales ? 'متبقي' : 'خصم من الرصيد'}: \$${remainingAmount.toStringAsFixed(2)}',
+                style: TextStyle(
                   fontSize: 11,
-                  color: AppTheme.dangerColor,
+                  color:
+                      isSales ? AppTheme.dangerColor : AppTheme.successColor,
                   fontWeight: FontWeight.bold,
                 ),
               ),
@@ -710,18 +731,18 @@ class _ClientDetailsPageState extends State<ClientDetailsPage>
                   mainAxisAlignment: MainAxisAlignment.spaceBetween,
                   children: [
                     Text(
-                      'المدفوع: \$${paidAmount.toStringAsFixed(2)}',
+                      '${document.paidLabel}: \$${paidAmount.toStringAsFixed(2)}',
                       style: const TextStyle(
                         fontWeight: FontWeight.bold,
                         fontSize: 13,
                       ),
                     ),
                     Text(
-                      '${ClientBalance.invoiceChangeLabel(remainingAmount, isArabic: true)}: \$${remainingAmount.abs().toStringAsFixed(2)}',
+                      '${document.remainingLabel(remainingAmount)}: \$${remainingAmount.abs().toStringAsFixed(2)}',
                       style: TextStyle(
                         fontWeight: FontWeight.bold,
                         color:
-                            remainingAmount < 0
+                            document.remainingIsCredit(remainingAmount)
                                 ? AppTheme.successColor
                                 : AppTheme.dangerColor,
                         fontSize: 13,
@@ -787,9 +808,11 @@ class _ClientDetailsPageState extends State<ClientDetailsPage>
                                     isSales
                                         ? SalesInvoicePage(
                                           initialInvoiceData: invoice,
+                                          firestore: widget.firestore,
                                         )
                                         : SalesInvoicePage(
                                           initialReturnData: invoice,
+                                          firestore: widget.firestore,
                                         ),
                           ),
                         );
@@ -1007,7 +1030,9 @@ class _ClientDetailsPageState extends State<ClientDetailsPage>
                             Icons.more_vert_rounded,
                             color: Colors.grey,
                           ),
-                          onSelected: (val) {
+                          onSelected: (val) async {
+                            if (!await _isManualRecord(rec, isArabic)) return;
+                            if (!context.mounted) return;
                             if (val == 'edit') {
                               _showEditBalanceRecordDialog(context, rec);
                             } else if (val == 'delete') {
@@ -1100,6 +1125,43 @@ class _ClientDetailsPageState extends State<ClientDetailsPage>
         );
       },
     );
+  }
+
+  /// Rows of an existing invoice or return can't be changed here: that would
+  /// leave the document as it was and correct the balance twice. Tells the
+  /// user where to go instead.
+  Future<bool> _isManualRecord(
+    ClientBalanceRecord record,
+    bool isArabic,
+  ) async {
+    String message;
+    try {
+      switch (await _syncService.balanceRecordSource(record)) {
+        case BalanceRecordSource.manual:
+          return true;
+        case BalanceRecordSource.salesInvoice:
+          message =
+              isArabic
+                  ? 'هذه الحركة تابعة لفاتورة المبيعات #${record.invoiceNumber}. عدّل الفاتورة نفسها أو احذفها وسيتم تحديث الرصيد تلقائياً'
+                  : 'This record belongs to sales invoice #${record.invoiceNumber}. Edit or delete the invoice itself and the balance will update.';
+        case BalanceRecordSource.salesReturn:
+          message =
+              isArabic
+                  ? 'هذه الحركة تابعة لمرتجع المبيعات #${record.invoiceNumber}. عدّل المرتجع نفسه أو احذفه وسيتم تحديث الرصيد تلقائياً'
+                  : 'This record belongs to sales return #${record.invoiceNumber}. Edit or delete the return itself and the balance will update.';
+      }
+    } catch (e) {
+      message = isArabic ? 'تعذر التحقق من الحركة: $e' : 'Could not check: $e';
+    }
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(message),
+          backgroundColor: AppTheme.warningColor,
+        ),
+      );
+    }
+    return false;
   }
 
   void _confirmDeleteBalanceRecord(

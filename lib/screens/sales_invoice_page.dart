@@ -24,10 +24,14 @@ class SalesInvoicePage extends StatefulWidget {
   /// saved return, and saving updates it.
   final Map<String, dynamic>? initialReturnData;
 
+  /// Defaults to [FirebaseFirestore.instance]; tests pass an in-memory store.
+  final FirebaseFirestore? firestore;
+
   const SalesInvoicePage({
     super.key,
     this.initialInvoiceData,
     this.initialReturnData,
+    this.firestore,
   });
 
   @override
@@ -37,9 +41,10 @@ class SalesInvoicePage extends StatefulWidget {
 class _SalesInvoicePageState extends State<SalesInvoicePage>
     with SingleTickerProviderStateMixin {
   late TabController _tabController;
-  final ClientInvoiceBalanceSyncService _syncService =
-      ClientInvoiceBalanceSyncService();
-  final FirebaseFirestore _firestore = FirebaseFirestore.instance;
+  late final FirebaseFirestore _firestore =
+      widget.firestore ?? FirebaseFirestore.instance;
+  late final ClientInvoiceBalanceSyncService _syncService =
+      ClientInvoiceBalanceSyncService(firestore: _firestore);
   late final InvoiceNumberService _numberService = InvoiceNumberService(
     firestore: _firestore,
   );
@@ -49,6 +54,7 @@ class _SalesInvoicePageState extends State<SalesInvoicePage>
   final TextEditingController _invoiceNumberController =
       TextEditingController();
   DateTime _selectedDate = DateTime.now();
+  bool _datePicked = false;
   String? _selectedClientId;
   String? _selectedClientName;
   String? _selectedClientPhone;
@@ -122,10 +128,10 @@ class _SalesInvoicePageState extends State<SalesInvoicePage>
   late String _returnNumber;
   final TextEditingController _returnNumberController = TextEditingController();
   DateTime _returnDate = DateTime.now();
+  bool _returnDatePicked = false;
   String? _returnClientId;
   String? _returnClientName;
   String? _returnClientPhone;
-  String _returnPaymentMethod = 'Cash';
 
   final TextEditingController _returnClientSearchController =
       TextEditingController();
@@ -207,7 +213,8 @@ class _SalesInvoicePageState extends State<SalesInvoicePage>
     _notesController.text = _notes;
     _clientSearchController.text = _selectedClientName ?? '';
 
-    final rawDate = inv['createdAt'] ?? inv['date'];
+    // The invoice's own date, not when it was typed in.
+    final rawDate = inv['date'] ?? inv['createdAt'];
     if (rawDate is Timestamp) {
       _selectedDate = rawDate.toDate();
     } else if (rawDate is DateTime) {
@@ -310,19 +317,16 @@ class _SalesInvoicePageState extends State<SalesInvoicePage>
     _loadSuggestedNumber(InvoiceSequence.salesReturn, _returnNumberController);
   }
 
-  /// Pre-fills the next serial number (highest used + 1).
+  /// Pre-fills the next serial number (the smallest one never used).
   Future<void> _loadSuggestedNumber(
     InvoiceSequence sequence,
     TextEditingController controller,
   ) async {
-    try {
-      final next = await _numberService.suggestNext(sequence);
-      // Never overwrite a number the user has already typed.
-      if (mounted && controller.text.trim().isEmpty) {
-        controller.text = '$next';
-      }
-    } catch (_) {
-      // If it can't be loaded (e.g. offline) the user can still type it.
+    // If it can't be loaded (e.g. offline) the user can still type it.
+    final next = await _numberService.trySuggestNext(sequence);
+    // Never overwrite a number the user has already typed.
+    if (next != null && mounted && controller.text.trim().isEmpty) {
+      controller.text = '$next';
     }
   }
 
@@ -345,21 +349,29 @@ class _SalesInvoicePageState extends State<SalesInvoicePage>
     return '$number';
   }
 
-  void _showDuplicateNumberError(
+  Future<void> _showDuplicateNumberError(
     DuplicateInvoiceNumberException error,
     TextEditingController controller,
     bool isArabic, {
     required bool isReturn,
-  }) {
-    controller.text = '${error.nextAvailable}';
+  }) async {
+    final next = await _numberService.trySuggestNext(
+      isReturn ? InvoiceSequence.salesReturn : InvoiceSequence.salesInvoice,
+    );
+    if (!mounted) return;
+    // Keep a different number the user typed while this was loading.
+    final fillIn =
+        next != null &&
+        InvoiceNumberService.parse(controller.text) == error.number;
+    if (fillIn) controller.text = '$next';
     final kindAr = isReturn ? 'المرتجع' : 'الفاتورة';
     final kindEn = isReturn ? 'Return' : 'Invoice';
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
         content: Text(
           isArabic
-              ? 'رقم $kindAr #${error.number} مستخدم بالفعل. تم وضع الرقم المتاح التالي #${error.nextAvailable}'
-              : '$kindEn #${error.number} already exists. The next available number #${error.nextAvailable} was filled in.',
+              ? 'رقم $kindAr #${error.number} مستخدم بالفعل.${fillIn ? ' تم وضع الرقم المتاح التالي #$next' : ''}'
+              : '$kindEn #${error.number} already exists.${fillIn ? ' The next available number #$next was filled in.' : ''}',
         ),
         backgroundColor: Colors.red,
       ),
@@ -596,6 +608,8 @@ class _SalesInvoicePageState extends State<SalesInvoicePage>
       final number = _readSerialNumber(_invoiceNumberController, isArabic);
       if (number == null) return;
       _invoiceNumber = number;
+      // The form may have been open since yesterday.
+      if (!_datePicked) _selectedDate = DateTime.now();
     } else if (_invoiceNumberController.text.trim() != _invoiceNumber) {
       final number = _readSerialNumber(_invoiceNumberController, isArabic);
       if (number == null) return;
@@ -653,6 +667,7 @@ class _SalesInvoicePageState extends State<SalesInvoicePage>
 
       final success = await SalesInvoiceUpdateService.updateSalesInvoice(
         context: context,
+        database: _firestore,
         oldInvoice: widget.initialInvoiceData!,
         newInvoice: newInvoiceData,
       );
@@ -727,7 +742,10 @@ class _SalesInvoicePageState extends State<SalesInvoicePage>
         _paidAmount = 0.0;
         _discountController.text = '0.0';
         _paidController.text = '0.0';
+        _notes = '';
         _notesController.clear();
+        _selectedDate = DateTime.now();
+        _datePicked = false;
         _productSearchController.clear();
         _productSearchQuery = '';
         _generateInvoiceNumber();
@@ -788,6 +806,39 @@ class _SalesInvoicePageState extends State<SalesInvoicePage>
     }
   }
 
+  /// Shows an error and returns false when the return's discount or refund
+  /// can't be right. Half a cent is allowed for rounding.
+  bool _checkReturnAmounts(bool isArabic) {
+    bool invalid(TextEditingController field, double value, double max) {
+      final text = field.text.trim();
+      if (text.isNotEmpty && double.tryParse(text) == null) return true;
+      return !(value >= 0 && value <= max + 0.005);
+    }
+
+    final String message;
+    if (invalid(_returnDiscountController, _returnDiscount, _returnSubtotal)) {
+      message =
+          isArabic
+              ? 'الخصم يجب أن يكون رقماً من صفر حتى \$${_returnSubtotal.toStringAsFixed(2)}'
+              : 'The discount must be a number from 0 to \$${_returnSubtotal.toStringAsFixed(2)}';
+    } else if (invalid(
+      _returnRefundController,
+      _returnRefundAmount,
+      _returnTotalAmount,
+    )) {
+      message =
+          isArabic
+              ? 'المبلغ المسترد يجب أن يكون رقماً من صفر حتى إجمالي المرتجع \$${_returnTotalAmount.toStringAsFixed(2)}'
+              : 'The refund must be a number from 0 to the return total \$${_returnTotalAmount.toStringAsFixed(2)}';
+    } else {
+      return true;
+    }
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text(message), backgroundColor: Colors.red),
+    );
+    return false;
+  }
+
   Future<void> _submitSalesReturnEdit(bool isArabic) async {
     if (_returnLineItems.isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
@@ -802,6 +853,7 @@ class _SalesInvoicePageState extends State<SalesInvoicePage>
       );
       return;
     }
+    if (!_checkReturnAmounts(isArabic)) return;
     final returnId = widget.initialReturnData!['id']?.toString() ?? '';
     if (returnId.isEmpty) return;
 
@@ -896,16 +948,21 @@ class _SalesInvoicePageState extends State<SalesInvoicePage>
       return;
     }
 
+    if (!_checkReturnAmounts(isArabic)) return;
     final returnNumber = _readSerialNumber(_returnNumberController, isArabic);
     if (returnNumber == null) return;
     _returnNumber = returnNumber;
+    // The form may have been open since yesterday.
+    if (!_returnDatePicked) _returnDate = DateTime.now();
 
     setState(() => _isReturnSubmitting = true);
 
+    var returnWasSaved = false;
     try {
-      await _syncService.processSalesReturn(
+      final result = await _syncService.processSalesReturn(
         clientId: _returnClientId!,
         clientName: _returnClientName ?? '',
+        clientPhone: _returnClientPhone,
         returnNumber: _returnNumber,
         returnedItems: _returnLineItems,
         subtotal: _returnSubtotal,
@@ -916,14 +973,16 @@ class _SalesInvoicePageState extends State<SalesInvoicePage>
         reason: _returnNotes,
       );
 
+      returnWasSaved = true;
+
       if (!mounted) return;
 
       final returnDataToPrint = {
+        'invoiceNumber': _returnNumber,
         'returnNumber': _returnNumber,
         'clientName': _returnClientName,
         'clientPhone': _returnClientPhone,
         'phone': _returnClientPhone,
-        'paymentMethod': _returnPaymentMethod,
         'date': _returnDate,
         'items': List<Map<String, dynamic>>.from(_returnLineItems),
         'subtotal': _returnSubtotal,
@@ -931,6 +990,8 @@ class _SalesInvoicePageState extends State<SalesInvoicePage>
         'totalAmount': _returnTotalAmount,
         'paidAmount': _returnRefundAmount,
         'remainingAmount': _returnRemainingAmount,
+        'previousBalance': result.previousBalance,
+        'balanceAfter': result.balanceAfter,
         'isReturn': true,
       };
 
@@ -945,7 +1006,10 @@ class _SalesInvoicePageState extends State<SalesInvoicePage>
         _returnRefundAmount = 0.0;
         _returnDiscountController.text = '0.0';
         _returnRefundController.text = '0.0';
+        _returnNotes = '';
         _returnNotesController.clear();
+        _returnDate = DateTime.now();
+        _returnDatePicked = false;
         _returnProductSearchController.clear();
         _returnProductSearchQuery = '';
         _generateReturnNumber();
@@ -986,8 +1050,14 @@ class _SalesInvoicePageState extends State<SalesInvoicePage>
       setState(() => _isReturnSubmitting = false);
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text('Error saving return: $e'),
-          backgroundColor: Colors.red,
+          content: Text(
+            returnWasSaved
+                ? (isArabic
+                    ? 'تم حفظ المرتجع، لكن تعذر تجهيز نافذة العرض: $e'
+                    : 'Return saved, but the preview dialog could not be prepared: $e')
+                : '${isArabic ? "خطأ في حفظ المرتجع: " : "Return save error: "}$e',
+          ),
+          backgroundColor: returnWasSaved ? AppTheme.warningColor : Colors.red,
         ),
       );
     }
@@ -1155,7 +1225,12 @@ class _SalesInvoicePageState extends State<SalesInvoicePage>
                               firstDate: DateTime(2020),
                               lastDate: DateTime(2030),
                             );
-                            if (d != null) setState(() => _selectedDate = d);
+                            if (d != null) {
+                              setState(() {
+                                _selectedDate = d;
+                                _datePicked = true;
+                              });
+                            }
                           },
                         ),
                       ],
@@ -1559,63 +1634,10 @@ class _SalesInvoicePageState extends State<SalesInvoicePage>
                           physics: const NeverScrollableScrollPhysics(),
                           itemCount: _lineItems.length,
                           itemBuilder: (context, index) {
-                            final item = _lineItems[index];
-                            return _SalesInvoiceItemTile(
-                              key: ValueKey(item['productId'] ?? index),
-                              item: item,
-                              isArabic: isArabic,
-                              onRemove: () {
-                                setState(() => _lineItems.removeAt(index));
-                              },
-                              onIncrement: () {
-                                setState(() {
-                                  item['quantity'] =
-                                      (item['quantity'] as num).toDouble() +
-                                      1.0;
-                                  item['total'] =
-                                      item['quantity'] * item['price'];
-                                });
-                              },
-                              onDecrement: () {
-                                setState(() {
-                                  item['quantity'] =
-                                      (item['quantity'] as num).toDouble() -
-                                      1.0;
-                                  item['total'] =
-                                      item['quantity'] * item['price'];
-                                });
-                              },
-                              onQuantityChanged: (newQty) {
-                                setState(() {
-                                  item['quantity'] = newQty;
-                                  item['total'] =
-                                      item['quantity'] * item['price'];
-                                });
-                              },
-                              onTierChanged: (val) {
-                                setState(() {
-                                  item['selectedTier'] = val;
-                                  if (val == 'price1') {
-                                    item['price'] =
-                                        item['price1'] ?? item['price'];
-                                  } else if (val == 'price2') {
-                                    item['price'] = item['price2'];
-                                  } else if (val == 'price3') {
-                                    item['price'] = item['price3'];
-                                  }
-                                  item['total'] =
-                                      (item['quantity'] as num) *
-                                      (item['price'] as num);
-                                });
-                              },
-                              onCustomPriceChanged: (newPrice) {
-                                setState(() {
-                                  item['price'] = newPrice;
-                                  item['total'] =
-                                      (item['quantity'] as num) *
-                                      (item['price'] as num);
-                                });
-                              },
+                            return _buildItemTile(
+                              _lineItems,
+                              index,
+                              isArabic,
                             );
                           },
                         ),
@@ -1902,6 +1924,43 @@ class _SalesInvoicePageState extends State<SalesInvoicePage>
     );
   }
 
+  /// One product line of an invoice or return, with editable quantity and
+  /// price. Changes are written straight into [items].
+  Widget _buildItemTile(
+    List<Map<String, dynamic>> items,
+    int index,
+    bool isArabic, {
+    Color accentColor = AppTheme.primaryColor,
+  }) {
+    final item = items[index];
+    void change({num? quantity, num? price}) {
+      setState(() {
+        if (quantity != null) item['quantity'] = quantity;
+        if (price != null) item['price'] = price;
+        item['total'] = (item['quantity'] as num) * (item['price'] as num);
+      });
+    }
+
+    return _SalesInvoiceItemTile(
+      key: ValueKey(item['productId'] ?? index),
+      item: item,
+      isArabic: isArabic,
+      accentColor: accentColor,
+      onRemove: () => setState(() => items.removeAt(index)),
+      onIncrement:
+          () => change(quantity: (item['quantity'] as num).toDouble() + 1.0),
+      onDecrement:
+          () => change(quantity: (item['quantity'] as num).toDouble() - 1.0),
+      onQuantityChanged: (quantity) => change(quantity: quantity),
+      onTierChanged: (tier) {
+        item['selectedTier'] = tier;
+        // 'custom' keeps the current price until a new one is typed.
+        change(price: tier == 'custom' ? null : item[tier] as num?);
+      },
+      onCustomPriceChanged: (price) => change(price: price),
+    );
+  }
+
   Widget _buildReturnsTab(BuildContext context, bool isArabic) {
     return LayoutBuilder(
       builder: (context, constraints) {
@@ -1944,7 +2003,10 @@ class _SalesInvoicePageState extends State<SalesInvoicePage>
                               ),
                             );
                             if (picked != null) {
-                              setState(() => _returnDate = picked);
+                              setState(() {
+                                _returnDate = picked;
+                                _returnDatePicked = true;
+                              });
                             }
                           },
                         ),
@@ -2223,166 +2285,16 @@ class _SalesInvoicePageState extends State<SalesInvoicePage>
                         ),
                       )
                     else
-                      ListView.separated(
+                      ListView.builder(
                         shrinkWrap: true,
                         physics: const NeverScrollableScrollPhysics(),
                         itemCount: _returnLineItems.length,
-                        separatorBuilder: (_, __) => const Divider(),
                         itemBuilder: (context, index) {
-                          final item = _returnLineItems[index];
-                          return Padding(
-                            padding: const EdgeInsets.symmetric(vertical: 4),
-                            child: Column(
-                              children: [
-                                Row(
-                                  children: [
-                                    Expanded(
-                                      child: Text(
-                                        item['productName'] ?? '',
-                                        style: const TextStyle(
-                                          fontWeight: FontWeight.bold,
-                                          fontSize: 14,
-                                        ),
-                                      ),
-                                    ),
-                                    Text(
-                                      '\$${(item['total'] as num).toStringAsFixed(2)}',
-                                      style: const TextStyle(
-                                        fontWeight: FontWeight.bold,
-                                        color: AppTheme.dangerColor,
-                                        fontSize: 15,
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                                const SizedBox(height: 6),
-                                Row(
-                                  children: [
-                                    Text(
-                                      isArabic
-                                          ? 'سعر الإرجاع: '
-                                          : 'Return Price: ',
-                                      style: const TextStyle(
-                                        fontSize: 12,
-                                        color: Colors.grey,
-                                      ),
-                                    ),
-                                    DropdownButton<String>(
-                                      value: item['selectedTier'] ?? 'price1',
-                                      isDense: true,
-                                      style: TextStyle(
-                                        fontSize: 12,
-                                        color:
-                                            Theme.of(
-                                              context,
-                                            ).textTheme.bodyMedium?.color,
-                                      ),
-                                      items: [
-                                        DropdownMenuItem(
-                                          value: 'price1',
-                                          child: Text(
-                                            '${isArabic ? "سعر 1" : "Price 1"} (\$${((item['price1'] ?? item['price']) as num).toStringAsFixed(2)})',
-                                          ),
-                                        ),
-                                        if (item['price2'] != null)
-                                          DropdownMenuItem(
-                                            value: 'price2',
-                                            child: Text(
-                                              '${isArabic ? "سعر 2" : "Price 2"} (\$${(item['price2'] as num).toStringAsFixed(2)})',
-                                            ),
-                                          ),
-                                        if (item['price3'] != null)
-                                          DropdownMenuItem(
-                                            value: 'price3',
-                                            child: Text(
-                                              '${isArabic ? "سعر 3" : "Price 3"} (\$${(item['price3'] as num).toStringAsFixed(2)})',
-                                            ),
-                                          ),
-                                        DropdownMenuItem(
-                                          value: 'custom',
-                                          child: Text(
-                                            isArabic
-                                                ? 'سعر خاص ✏️'
-                                                : 'Custom Price ✏️',
-                                          ),
-                                        ),
-                                      ],
-                                      onChanged: (val) {
-                                        if (val == null) return;
-                                        setState(() {
-                                          item['selectedTier'] = val;
-                                          if (val == 'price1') {
-                                            item['price'] =
-                                                item['price1'] ?? item['price'];
-                                          } else if (val == 'price2') {
-                                            item['price'] = item['price2'];
-                                          } else if (val == 'price3') {
-                                            item['price'] = item['price3'];
-                                          }
-                                          item['total'] =
-                                              (item['quantity'] as num) *
-                                              (item['price'] as num);
-                                        });
-                                      },
-                                    ),
-                                    const Spacer(),
-
-                                    // Quantity Selector
-                                    IconButton(
-                                      icon: const Icon(
-                                        Icons.remove_circle_outline,
-                                        size: 20,
-                                      ),
-                                      onPressed: () {
-                                        setState(() {
-                                          if (item['quantity'] > 1) {
-                                            item['quantity'] -= 1;
-                                            item['total'] =
-                                                (item['quantity'] as num) *
-                                                (item['price'] as num);
-                                          } else {
-                                            _returnLineItems.removeAt(index);
-                                          }
-                                        });
-                                      },
-                                    ),
-                                    Text(
-                                      '${item['quantity']}',
-                                      style: const TextStyle(
-                                        fontWeight: FontWeight.bold,
-                                      ),
-                                    ),
-                                    IconButton(
-                                      icon: const Icon(
-                                        Icons.add_circle_outline,
-                                        size: 20,
-                                      ),
-                                      onPressed: () {
-                                        setState(() {
-                                          item['quantity'] += 1;
-                                          item['total'] =
-                                              (item['quantity'] as num) *
-                                              (item['price'] as num);
-                                        });
-                                      },
-                                    ),
-                                    IconButton(
-                                      icon: const Icon(
-                                        Icons.delete_outline,
-                                        color: Colors.red,
-                                        size: 20,
-                                      ),
-                                      onPressed: () {
-                                        setState(
-                                          () =>
-                                              _returnLineItems.removeAt(index),
-                                        );
-                                      },
-                                    ),
-                                  ],
-                                ),
-                              ],
-                            ),
+                          return _buildItemTile(
+                            _returnLineItems,
+                            index,
+                            isArabic,
+                            accentColor: AppTheme.dangerColor,
                           );
                         },
                       ),
@@ -2541,24 +2453,25 @@ class _SalesInvoicePageState extends State<SalesInvoicePage>
   }
 
   Widget _buildInvoicesHistoryTab(BuildContext context, bool isArabic) {
+    // Filtered by the invoice's own date, like the reports.
     Query query = _firestore.collection('sales_invoices');
 
     if (_selectedHistoryYear > 0 && _selectedHistoryMonth > 0) {
       final start = DateTime(_selectedHistoryYear, _selectedHistoryMonth, 1);
       final end = DateTime(_selectedHistoryYear, _selectedHistoryMonth + 1, 1);
       query = query
-          .where('createdAt', isGreaterThanOrEqualTo: Timestamp.fromDate(start))
-          .where('createdAt', isLessThan: Timestamp.fromDate(end))
-          .orderBy('createdAt', descending: true);
+          .where('date', isGreaterThanOrEqualTo: Timestamp.fromDate(start))
+          .where('date', isLessThan: Timestamp.fromDate(end))
+          .orderBy('date', descending: true);
     } else if (_selectedHistoryYear > 0) {
       final start = DateTime(_selectedHistoryYear, 1, 1);
       final end = DateTime(_selectedHistoryYear + 1, 1, 1);
       query = query
-          .where('createdAt', isGreaterThanOrEqualTo: Timestamp.fromDate(start))
-          .where('createdAt', isLessThan: Timestamp.fromDate(end))
-          .orderBy('createdAt', descending: true);
+          .where('date', isGreaterThanOrEqualTo: Timestamp.fromDate(start))
+          .where('date', isLessThan: Timestamp.fromDate(end))
+          .orderBy('date', descending: true);
     } else {
-      query = query.orderBy('createdAt', descending: true).limit(50);
+      query = query.orderBy('date', descending: true).limit(50);
     }
 
     return Column(
@@ -3140,6 +3053,7 @@ class _SalesInvoicePageState extends State<SalesInvoicePage>
 class _SalesInvoiceItemTile extends StatefulWidget {
   final Map<String, dynamic> item;
   final bool isArabic;
+  final Color accentColor;
   final VoidCallback onRemove;
   final VoidCallback onIncrement;
   final VoidCallback onDecrement;
@@ -3151,6 +3065,7 @@ class _SalesInvoiceItemTile extends StatefulWidget {
     super.key,
     required this.item,
     required this.isArabic,
+    this.accentColor = AppTheme.primaryColor,
     required this.onRemove,
     required this.onIncrement,
     required this.onDecrement,
@@ -3259,9 +3174,9 @@ class _SalesInvoiceItemTileState extends State<_SalesInvoiceItemTile> {
               ),
               Text(
                 '\$${(item['total'] as num).toStringAsFixed(2)}',
-                style: const TextStyle(
+                style: TextStyle(
                   fontWeight: FontWeight.bold,
-                  color: AppTheme.primaryColor,
+                  color: widget.accentColor,
                   fontSize: 15,
                 ),
               ),

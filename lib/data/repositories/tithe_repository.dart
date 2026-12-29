@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'package:cloud_firestore/cloud_firestore.dart';
+import '../../core/utils/sales_reports.dart';
 import '../models/product_model_new.dart';
 import '../models/tithe_payout_model.dart';
 
@@ -91,13 +92,13 @@ class TitheRepository {
 
       final monthlySalesRevenue = <String, double>{};
       final monthlyItemProfit = <String, double>{};
-      final monthlyReturns = <String, double>{};
+      final monthlyReturnsLostProfit = <String, double>{};
       final monthlyMfgExpenses = <String, double>{};
 
       // 1. Process Sales Invoices
       for (final doc in salesSnap.docs) {
         final data = doc.data();
-        final dt = _parseDate(data['timestamp'] ?? data['createdAt'] ?? data['date']);
+        final dt = _parseDate(reportDateOf(data));
         final monthKey = '${dt.year}-${dt.month.toString().padLeft(2, '0')}';
 
         final total = _toDouble(data['totalAmount']);
@@ -120,10 +121,11 @@ class TitheRepository {
       // 2. Process Returns
       for (final doc in returnsSnap.docs) {
         final data = doc.data();
-        final dt = _parseDate(data['createdAt'] ?? data['timestamp'] ?? data['date']);
+        final dt = _parseDate(reportDateOf(data));
         final monthKey = '${dt.year}-${dt.month.toString().padLeft(2, '0')}';
-        final total = _toDouble(data['totalAmount'] ?? data['netTotal']);
-        monthlyReturns[monthKey] = (monthlyReturns[monthKey] ?? 0) + total;
+        monthlyReturnsLostProfit[monthKey] =
+            (monthlyReturnsLostProfit[monthKey] ?? 0) +
+            returnLostProfit(data, productCostMap);
       }
 
       // 3. Process Manufacturing Expenses
@@ -139,7 +141,7 @@ class TitheRepository {
       final allMonthKeys = <String>{
         ...monthlySalesRevenue.keys,
         ...monthlyItemProfit.keys,
-        ...monthlyReturns.keys,
+        ...monthlyReturnsLostProfit.keys,
         ...monthlyMfgExpenses.keys,
       };
 
@@ -151,10 +153,10 @@ class TitheRepository {
 
       for (final key in allMonthKeys) {
         final itemProfit = monthlyItemProfit[key] ?? 0.0;
-        final returns = monthlyReturns[key] ?? 0.0;
+        final returnsLost = monthlyReturnsLostProfit[key] ?? 0.0;
         final mfgExp = monthlyMfgExpenses[key] ?? 0.0;
 
-        final netProf = itemProfit - returns - mfgExp;
+        final netProf = itemProfit - returnsLost - mfgExp;
         monthlyProfit[key] = netProf;
 
         final tithe = netProf > 0 ? (netProf * 0.10) : 0.0;

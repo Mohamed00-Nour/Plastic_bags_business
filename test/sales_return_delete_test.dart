@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:store_manager/services/client_invoice_balance_sync_service.dart';
+import 'package:store_manager/services/invoice_number_service.dart';
 import 'package:store_manager/services/sales_invoice_actions_service.dart';
 
 import 'support/memory_firestore.dart';
@@ -16,16 +17,15 @@ void main() {
     service = ClientInvoiceBalanceSyncService(firestore: store);
   });
 
-  /// Saves a return of 3 bags. The fake store can't apply
-  /// FieldValue.increment, so the balance and stock the real save would
-  /// produce are written as plain numbers afterwards.
+  /// Saves a return of 3 bags. The balance and stock are set afterwards so
+  /// each test starts from known numbers.
   Future<String> createReturn({
     String number = '1',
     double total = 40,
     double refund = 0,
     double balanceAfter = -40,
   }) async {
-    final id = await service.processSalesReturn(
+    final result = await service.processSalesReturn(
       clientId: 'client-1',
       clientName: 'Client',
       returnNumber: number,
@@ -40,7 +40,7 @@ void main() {
     );
     store.documents['clients/client-1']!['balance'] = balanceAfter;
     store.documents['products/p1']!['stockQuantity'] = 13.0;
-    return id;
+    return result.invoiceId;
   }
 
   Future<BuildContext> host(WidgetTester tester) async {
@@ -128,6 +128,19 @@ void main() {
 
     final newId = await createReturn(number: '4');
     expect(store.documents['invoice_numbers/return_4']!['documentId'], newId);
+  });
+
+  testWidgets('a deleted return number is not suggested again', (tester) async {
+    final numbers = InvoiceNumberService(firestore: store);
+    final id = await createReturn(number: '1');
+    await createReturn(number: '10');
+    expect(await numbers.suggestNext(InvoiceSequence.salesReturn), 2);
+
+    expect(await deleteReturn(tester, id), isTrue);
+
+    expect(await numbers.suggestNext(InvoiceSequence.salesReturn), 2);
+    await createReturn(number: '2');
+    expect(await numbers.suggestNext(InvoiceSequence.salesReturn), 3);
   });
 
   testWidgets('an invoice with the same number is not touched', (tester) async {

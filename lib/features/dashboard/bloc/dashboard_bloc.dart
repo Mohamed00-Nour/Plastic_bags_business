@@ -1,16 +1,19 @@
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
+import '../../../core/utils/sales_reports.dart';
 import '../../../data/models/product_model_new.dart';
 import 'dashboard_event.dart';
 import 'dashboard_state.dart';
 
 class DashboardBloc extends Bloc<DashboardEvent, DashboardState> {
-  final FirebaseFirestore _firestore = FirebaseFirestore.instance;
+  final FirebaseFirestore _firestore;
   DashboardDateRange _currentRange = DashboardDateRange.today;
   DateTime? _customStart;
   DateTime? _customEnd;
 
-  DashboardBloc() : super(DashboardInitial()) {
+  DashboardBloc({FirebaseFirestore? firestore})
+    : _firestore = firestore ?? FirebaseFirestore.instance,
+      super(DashboardInitial()) {
     on<DashboardLoadRequested>(_onLoad);
     on<DashboardRefreshRequested>(_onLoad);
     on<DashboardFilterChanged>(_onFilterChanged);
@@ -107,6 +110,7 @@ class DashboardBloc extends Bloc<DashboardEvent, DashboardState> {
       double totalCashCollected = 0.0;
       double totalPurchasesAmount = 0.0;
       double totalReturnsAmount = 0.0;
+      double totalReturnsLostProfit = 0.0;
       double totalManufacturingExpenses = 0.0;
       double totalProfit = 0.0;
       final monthlySalesRevenue = <String, double>{};
@@ -127,7 +131,7 @@ class DashboardBloc extends Bloc<DashboardEvent, DashboardState> {
       // Process Sales Invoices
       for (final doc in salesSnap.docs) {
         final data = doc.data();
-        final dt = _parseDate(data['timestamp'] ?? data['createdAt'] ?? data['date']);
+        final dt = _parseDate(reportDateOf(data));
 
         if (startDate != null && dt.isBefore(startDate)) continue;
         if (_currentRange == DashboardDateRange.custom &&
@@ -219,7 +223,7 @@ class DashboardBloc extends Bloc<DashboardEvent, DashboardState> {
       // Process Sales Returns
       for (final doc in returnsSnap.docs) {
         final data = doc.data();
-        final dt = _parseDate(data['createdAt'] ?? data['timestamp'] ?? data['date']);
+        final dt = _parseDate(reportDateOf(data));
 
         if (startDate != null && dt.isBefore(startDate)) continue;
         if (_currentRange == DashboardDateRange.custom &&
@@ -230,6 +234,9 @@ class DashboardBloc extends Bloc<DashboardEvent, DashboardState> {
 
         final total = _toDouble(data['totalAmount'] ?? data['netTotal']);
         totalReturnsAmount += total;
+        totalReturnsLostProfit += returnLostProfit(data, productCostMap);
+        // Cash paid back to the client.
+        totalCashCollected -= _toDouble(data['paidAmount']);
       }
 
       // Process Manufacturing Expenses (التصنيع -> المصاريف)
@@ -294,7 +301,7 @@ class DashboardBloc extends Bloc<DashboardEvent, DashboardState> {
           totalInventoryCostValue: totalInventoryCostValue,
           totalManufacturingExpenses: totalManufacturingExpenses,
           totalProfit:
-              totalProfit - totalReturnsAmount - totalManufacturingExpenses,
+              totalProfit - totalReturnsLostProfit - totalManufacturingExpenses,
           activeProductsCount: productList.length,
           lowStockCount: lowStockCount,
           totalClientsCount: clientsSnap.size,

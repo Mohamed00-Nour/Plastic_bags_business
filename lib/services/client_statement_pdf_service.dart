@@ -9,6 +9,7 @@ import 'package:printing/printing.dart';
 import '../core/theme/app_theme.dart';
 import '../core/utils/quantity_formatter.dart';
 import '../core/utils/client_balance.dart';
+import '../core/utils/sales_document.dart';
 import '../widgets/invoice_action_dialog.dart';
 import 'client_invoice_balance_sync_service.dart';
 import 'whatsapp_invoice_share_service.dart';
@@ -280,7 +281,7 @@ class ClientStatementPdfService {
     return pdf.save();
   }
 
-  /// Generate Sales Invoice Printable Receipt PDF
+  /// Generate the printable receipt PDF of a sales invoice or sales return
   static Future<Uint8List> generateSalesInvoicePdf({
     required Map<String, dynamic> invoiceData,
     String locale = 'ar',
@@ -295,7 +296,8 @@ class ClientStatementPdfService {
 
     final direction = pw.TextDirection.rtl;
 
-    final invoiceNumber = invoiceData['invoiceNumber'] ?? 'INV-000';
+    final document = SalesDocument(invoiceData);
+    final invoiceNumber = document.number;
     final clientName = invoiceData['clientName'] ?? 'عميل نقدي';
     final paymentMethod = invoiceData['paymentMethod'] ?? 'نقدي';
     final rawDate = invoiceData['date'] ?? invoiceData['createdAt'];
@@ -368,7 +370,7 @@ class ClientStatementPdfService {
                   crossAxisAlignment: pw.CrossAxisAlignment.start,
                   children: [
                     pw.Text(
-                      'فاتورة مبيعات',
+                      document.title,
                       style: pw.TextStyle(
                         font: boldFont,
                         fontSize: 22,
@@ -417,11 +419,13 @@ class ClientStatementPdfService {
                       'العميل: $clientName',
                       style: pw.TextStyle(font: boldFont, fontSize: 11),
                     ),
-                    pw.SizedBox(height: 4),
-                    pw.Text(
-                      'طريقة الدفع: $paymentMethod',
-                      style: pw.TextStyle(font: bodyFont, fontSize: 10),
-                    ),
+                    if (!document.isReturn) ...[
+                      pw.SizedBox(height: 4),
+                      pw.Text(
+                        'طريقة الدفع: $paymentMethod',
+                        style: pw.TextStyle(font: bodyFont, fontSize: 10),
+                      ),
+                    ],
                   ],
                 ),
               ],
@@ -520,28 +524,35 @@ class ClientStatementPdfService {
                       boldFont,
                       isPrimary: true,
                     ),
-                    _buildSummaryRow('المبلغ المدفوع', paidAmount, bodyFont),
                     _buildSummaryRow(
-                      ClientBalance.invoiceChangeLabel(remainingAmount, isArabic: true),
+                      document.isReturn ? document.paidLabel : 'المبلغ المدفوع',
+                      paidAmount,
+                      bodyFont,
+                    ),
+                    _buildSummaryRow(
+                      document.remainingLabel(remainingAmount),
                       remainingAmount.abs(),
                       boldFont,
-                      colorHex: remainingAmount < 0 ? '#059669' : '#DC2626',
+                      colorHex:
+                          document.remainingIsCredit(remainingAmount)
+                              ? '#059669'
+                              : '#DC2626',
                     ),
-                    pw.Divider(color: PdfColors.grey300),
-                    _buildSummaryRow(
-                      'رصيد العميل السابق',
-                      previousBalance,
-                      bodyFont,
-                      colorHex: '#D97706',
-                    ),
-                    _buildSummaryRow(
-                      balanceAfter < 0
-                          ? ClientBalance.label(balanceAfter, isArabic: true)
-                          : 'رصيد العميل بعد الفاتورة',
-                      balanceAfter,
-                      boldFont,
-                      colorHex: '#4338CA',
-                    ),
+                    if (document.hasBalance) ...[
+                      pw.Divider(color: PdfColors.grey300),
+                      _buildSummaryRow(
+                        'رصيد العميل السابق',
+                        previousBalance,
+                        bodyFont,
+                        colorHex: '#D97706',
+                      ),
+                      _buildSummaryRow(
+                        document.balanceAfterLabel(balanceAfter),
+                        balanceAfter,
+                        boldFont,
+                        colorHex: '#4338CA',
+                      ),
+                    ],
                   ],
                 ),
               ),
@@ -658,7 +669,7 @@ class ClientStatementPdfService {
         case 'sales_return':
           base =
               invoiceNumber.isNotEmpty
-                  ? 'مرتجع فاتورة #$invoiceNumber'
+                  ? 'مرتجع مبيعات #$invoiceNumber'
                   : 'مرتجع مبيعات';
           break;
         case 'payment':

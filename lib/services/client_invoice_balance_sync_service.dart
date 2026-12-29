@@ -16,6 +16,9 @@ class SalesInvoiceCreationResult {
   });
 }
 
+/// Where a balance history row comes from.
+enum BalanceRecordSource { manual, salesInvoice, salesReturn }
+
 /// Helper class to represent a client balance history item
 class ClientBalanceRecord {
   final String id;
@@ -372,15 +375,14 @@ class ClientInvoiceBalanceSyncService {
     });
   }
 
-  /// Process Sales Return with atomic WriteBatch:
-  /// 1. Increment Stock level in products/{id} (FieldValue.increment(+qty))
-  /// 2. Log stock movement in products/{id}/changes
-  /// 3. Create document in return_invoices & sales_returns
-  /// 4. Write entry into clients/{id}/balanceHistory (type: 'sales_return')
-  /// 5. Decrement client balance in clients/{id}
-  Future<String> processSalesReturn({
+  /// Saves a sales return in one transaction: reserves its number, writes the
+  /// return, adds the returned quantities to stock and lowers the client's
+  /// balance by the net credit (total - cash refund). If anything fails,
+  /// nothing is saved and the number stays free.
+  Future<SalesInvoiceCreationResult> processSalesReturn({
     required String clientId,
     required String clientName,
+    String? clientPhone,
     required String returnNumber,
     required List<Map<String, dynamic>> returnedItems,
     required double subtotal,
@@ -392,151 +394,119 @@ class ClientInvoiceBalanceSyncService {
     String? originalInvoiceId,
     String? originalInvoiceNumber,
   }) async {
-    final batch = _firestore.batch();
+    _checkReturnAmounts(
+      subtotal: subtotal,
+      discount: discount,
+      total: returnTotalAmount,
+      refund: refundAmount,
+    );
     final returnRef = _firestore.collection('return_invoices').doc();
     final returnId = returnRef.id;
-
-    // Returns are saved with a batch, which cannot check for duplicates, so
-    // the serial number is reserved first and freed again if saving fails.
-    final numberService = InvoiceNumberService(firestore: _firestore);
-    final serialNumber = InvoiceNumberService.parse(returnNumber);
-    if (serialNumber != null) {
-      await numberService.reserveStandalone(
-        InvoiceSequence.salesReturn,
-        serialNumber,
-        docId: returnId,
-      );
-    }
-    try {
-      return await _writeSalesReturn(
-        batch: batch,
-        returnRef: returnRef,
-        clientId: clientId,
-        clientName: clientName,
-        returnNumber: returnNumber,
-        returnedItems: returnedItems,
-        subtotal: subtotal,
-        discount: discount,
-        returnTotalAmount: returnTotalAmount,
-        refundAmount: refundAmount,
-        returnDate: returnDate,
-        reason: reason,
-        originalInvoiceId: originalInvoiceId,
-        originalInvoiceNumber: originalInvoiceNumber,
-      );
-    } catch (_) {
-      if (serialNumber != null) {
-        try {
-          await numberService.release(
-            InvoiceSequence.salesReturn,
-            returnNumber,
-          );
-        } catch (_) {}
-      }
-      rethrow;
-    }
-  }
-
-  Future<String> _writeSalesReturn({
-    required WriteBatch batch,
-    required DocumentReference<Map<String, dynamic>> returnRef,
-    required String clientId,
-    required String clientName,
-    required String returnNumber,
-    required List<Map<String, dynamic>> returnedItems,
-    required double subtotal,
-    required double discount,
-    required double returnTotalAmount,
-    required double refundAmount,
-    DateTime? returnDate,
-    String? reason,
-    String? originalInvoiceId,
-    String? originalInvoiceNumber,
-  }) async {
-    final returnId = returnRef.id;
+    final mirrorRef = _firestore.collection('sales_returns').doc(returnId);
+    final clientRef = _firestore.collection('clients').doc(clientId);
     final timestamp =
         returnDate != null
             ? Timestamp.fromDate(returnDate)
             : FieldValue.serverTimestamp();
+    final numberService = InvoiceNumberService(firestore: _firestore);
+    final serialNumber = InvoiceNumberService.parse(returnNumber);
+    // A copy: the caller's list belongs to a form that can still change.
+    final items = [for (final item in returnedItems) Map.of(item)];
+    final quantities = _returnedQuantities(items);
+    final names = _productNames(items);
 
-    // 1. Write Sales Return document
-    final returnData = {
-      'returnNumber': returnNumber,
-      'invoiceNumber': returnNumber,
-      'originalInvoiceId': originalInvoiceId ?? '',
-      'originalInvoiceNumber': originalInvoiceNumber ?? '',
-      'clientId': clientId,
-      'clientName': clientName,
-      'items': returnedItems,
-      'subtotal': subtotal,
-      'discount': discount,
-      'returnTotalAmount': returnTotalAmount,
-      'totalAmount': returnTotalAmount,
-      'paidAmount': refundAmount,
-      'remainingAmount':
-          (returnTotalAmount - refundAmount) < 0
-              ? 0.0
-              : (returnTotalAmount - refundAmount),
-      'isReturn': true,
-      'reason': reason ?? '',
-      'notes': reason ?? '',
-      'date': timestamp,
-      'createdAt': FieldValue.serverTimestamp(),
-    };
+    return _firestore.runTransaction((transaction) async {
+      // --- ALL READS ---
+      final numberCheck =
+          serialNumber == null
+              ? null
+              : await numberService.check(
+                transaction,
+                InvoiceSequence.salesReturn,
+                serialNumber,
+              );
+      final clientSnapshot = await transaction.get(clientRef);
+      if (!clientSnapshot.exists) {
+        throw StateError('Client $clientId no longer exists.');
+      }
+      final productSnapshots =
+          <String, DocumentSnapshot<Map<String, dynamic>>>{};
+      for (final id in quantities.keys) {
+        productSnapshots[id] = await transaction.get(
+          _firestore.collection('products').doc(id),
+        );
+      }
 
-    batch.set(returnRef, returnData);
-    batch.set(_firestore.collection('sales_returns').doc(returnId), returnData);
+      final previousBalance = _asDouble(clientSnapshot.data()?['balance']);
+      final balanceAfter = previousBalance - (returnTotalAmount - refundAmount);
 
-    // 2. Increment Stock level & log changes
-    for (final item in returnedItems) {
-      final String productId = item['productId'] ?? '';
-      final double qty =
-          (item['quantity'] ?? 0.0) is num
-              ? (item['quantity'] as num).toDouble()
-              : double.tryParse(item['quantity'].toString()) ?? 0.0;
+      // --- ALL WRITES ---
+      if (numberCheck != null) {
+        numberService.reserve(transaction, numberCheck, docId: returnId);
+      }
 
-      if (productId.isNotEmpty && qty > 0) {
-        final productRef = _firestore.collection('products').doc(productId);
-        final productSnapshot = await productRef.get();
-        final stockBefore = _stockFromSnapshot(productSnapshot);
-        final stockAfter = stockBefore + qty;
-        batch.update(productRef, {
-          'stockQuantity': FieldValue.increment(qty),
+      final returnData = {
+        'returnNumber': returnNumber,
+        'invoiceNumber': returnNumber,
+        'originalInvoiceId': originalInvoiceId ?? '',
+        'originalInvoiceNumber': originalInvoiceNumber ?? '',
+        'clientId': clientId,
+        'clientName': clientName,
+        'clientPhone': clientPhone ?? '',
+        'items': items,
+        'subtotal': subtotal,
+        'discount': discount,
+        'returnTotalAmount': returnTotalAmount,
+        'totalAmount': returnTotalAmount,
+        'paidAmount': refundAmount,
+        'remainingAmount': _returnCredit(returnTotalAmount, refundAmount),
+        'previousBalance': previousBalance,
+        'balanceAfter': balanceAfter,
+        'isReturn': true,
+        'reason': reason ?? '',
+        'notes': reason ?? '',
+        'date': timestamp,
+        'createdAt': FieldValue.serverTimestamp(),
+      };
+      transaction.set(returnRef, returnData);
+      transaction.set(mirrorRef, returnData);
+
+      for (final entry in quantities.entries) {
+        final snapshot = productSnapshots[entry.key]!;
+        // The product may have been deleted; the credit still counts.
+        if (!snapshot.exists) continue;
+        final before = _stockFromSnapshot(snapshot);
+        final after = before + entry.value;
+        final name = names[entry.key] ?? '';
+        transaction.update(snapshot.reference, {
+          'stockQuantity': after,
           'updatedAt': FieldValue.serverTimestamp(),
         });
-
-        final changeRef = productRef.collection('changes').doc();
-        batch.set(changeRef, {
+        transaction.set(snapshot.reference.collection('changes').doc(), {
           'timestamp': FieldValue.serverTimestamp(),
-          'quantityChange': qty,
+          'quantityChange': entry.value,
           'operationType': 'sales_return',
           'invoiceId': returnId,
           'invoiceNumber': returnNumber,
-          'productName': item['productName'] ?? '',
+          'productName': name,
         });
-        _setStockLogInBatch(
-          batch,
-          productId: productId,
-          productName: item['productName']?.toString() ?? '',
+        _setStockLog(
+          transaction,
+          productId: entry.key,
+          productName: name,
           type: 'incoming',
-          quantity: qty,
-          stockBefore: stockBefore,
-          stockAfter: stockAfter,
+          quantity: entry.value,
+          stockBefore: before,
+          stockAfter: after,
           referenceId: returnId,
           note: 'Sales return #$returnNumber',
         );
       }
-    }
 
-    // 3. Update Client Balance & write balanceHistory
-    if (clientId.isNotEmpty) {
-      final clientRef = _firestore.collection('clients').doc(clientId);
-      final netCredit = returnTotalAmount - refundAmount;
-      batch.update(clientRef, {
-        'balance': FieldValue.increment(-netCredit),
+      transaction.update(clientRef, {
+        'balance': balanceAfter,
         'updatedAt': FieldValue.serverTimestamp(),
       });
-
       for (final row in _salesReturnHistoryRows(
         returnId: returnId,
         returnNumber: returnNumber,
@@ -544,13 +514,43 @@ class ClientInvoiceBalanceSyncService {
         refundAmount: refundAmount,
         timestamp: timestamp,
       )) {
-        batch.set(clientRef.collection('balanceHistory').doc(), row);
+        transaction.set(clientRef.collection('balanceHistory').doc(), row);
       }
-    }
 
-    await batch.commit();
-    return returnId;
+      return SalesInvoiceCreationResult(
+        invoiceId: returnId,
+        previousBalance: previousBalance,
+        balanceAfter: balanceAfter,
+      );
+    });
   }
+
+  /// Rejects amounts that would move the client's balance the wrong way.
+  /// Half a cent is allowed for rounding.
+  static void _checkReturnAmounts({
+    required double subtotal,
+    required double discount,
+    required double total,
+    required double refund,
+  }) {
+    if (!(discount >= 0 && discount <= subtotal + 0.005)) {
+      throw ArgumentError.value(discount, 'discount');
+    }
+    if (!(refund >= 0 && refund <= total + 0.005)) {
+      throw ArgumentError.value(refund, 'refundAmount');
+    }
+  }
+
+  /// What the return takes off the client's debt.
+  static double _returnCredit(double total, double refund) =>
+      total - refund < 0 ? 0.0 : total - refund;
+
+  static Map<String, String> _productNames(List<Map<String, dynamic>> items) =>
+      {
+        for (final item in items)
+          if ((item['productId']?.toString() ?? '').isNotEmpty)
+            item['productId'].toString(): item['productName']?.toString() ?? '',
+      };
 
   /// Balance-history rows of a sales return: the return total (reduces the
   /// debt) and, when cash was paid back, the refund (adds it back).
@@ -625,6 +625,12 @@ class ClientInvoiceBalanceSyncService {
     required DateTime returnDate,
     String? reason,
   }) async {
+    _checkReturnAmounts(
+      subtotal: subtotal,
+      discount: discount,
+      total: returnTotalAmount,
+      refund: refundAmount,
+    );
     final returnRef = _firestore.collection('return_invoices').doc(returnId);
     final mirrorRef = _firestore.collection('sales_returns').doc(returnId);
 
@@ -648,11 +654,7 @@ class ClientInvoiceBalanceSyncService {
                 .docs;
 
     final newQty = _returnedQuantities(returnedItems);
-    final newNames = <String, String>{
-      for (final item in returnedItems)
-        if ((item['productId']?.toString() ?? '').isNotEmpty)
-          item['productId'].toString(): item['productName']?.toString() ?? '',
-    };
+    final newNames = _productNames(returnedItems);
 
     final numberService = InvoiceNumberService(firestore: _firestore);
     final newSerialNumber = InvoiceNumberService.parse(returnNumber);
@@ -779,10 +781,10 @@ class ClientInvoiceBalanceSyncService {
         'returnTotalAmount': returnTotalAmount,
         'totalAmount': returnTotalAmount,
         'paidAmount': refundAmount,
-        'remainingAmount':
-            returnTotalAmount - refundAmount < 0
-                ? 0.0
-                : returnTotalAmount - refundAmount,
+        'remainingAmount': _returnCredit(returnTotalAmount, refundAmount),
+        // Returns saved by older versions have no previous balance.
+        if (old['previousBalance'] != null)
+          'balanceAfter': _asDouble(old['previousBalance']) - newNet,
         'reason': reason ?? '',
         'notes': reason ?? '',
         'date': Timestamp.fromDate(returnDate),
@@ -1052,33 +1054,6 @@ class ClientInvoiceBalanceSyncService {
     );
   }
 
-  void _setStockLogInBatch(
-    WriteBatch batch, {
-    required String productId,
-    required String productName,
-    required String type,
-    required double quantity,
-    required double stockBefore,
-    required double stockAfter,
-    required String referenceId,
-    required String note,
-  }) {
-    final logRef = _firestore.collection('stock_logs').doc();
-    batch.set(
-      logRef,
-      _stockLogData(
-        productId: productId,
-        productName: productName,
-        type: type,
-        quantity: quantity,
-        stockBefore: stockBefore,
-        stockAfter: stockAfter,
-        referenceId: referenceId,
-        note: note,
-      ),
-    );
-  }
-
   static Map<String, dynamic> _stockLogData({
     required String productId,
     required String productName,
@@ -1121,11 +1096,35 @@ class ClientInvoiceBalanceSyncService {
     await batch.commit();
   }
 
-  /// Delete a client balance history record & adjust client balance
+  /// Whether [record] was written by an invoice or a return that still
+  /// exists. Such rows may only change together with their document;
+  /// otherwise the balance is corrected twice. Rows left behind by a deleted
+  /// document are not linked.
+  Future<BalanceRecordSource> balanceRecordSource(
+    ClientBalanceRecord record,
+  ) async {
+    final id = record.invoiceId;
+    if (id.isEmpty) return BalanceRecordSource.manual;
+    final salesReturn =
+        await _firestore.collection('return_invoices').doc(id).get();
+    if (salesReturn.exists) return BalanceRecordSource.salesReturn;
+    final invoice = await _firestore.collection('sales_invoices').doc(id).get();
+    if (invoice.exists) return BalanceRecordSource.salesInvoice;
+    return BalanceRecordSource.manual;
+  }
+
+  Future<void> _requireManualRecord(ClientBalanceRecord record) async {
+    if (await balanceRecordSource(record) != BalanceRecordSource.manual) {
+      throw StateError('Edit or delete the invoice or return itself.');
+    }
+  }
+
+  /// Delete a manual client balance history record & adjust client balance
   Future<void> deleteBalanceRecord({
     required String clientId,
     required ClientBalanceRecord record,
   }) async {
+    await _requireManualRecord(record);
     final docId = record.id.split('_').first;
     final batch = _firestore.batch();
     final historyRef = _firestore
@@ -1153,7 +1152,7 @@ class ClientInvoiceBalanceSyncService {
     await batch.commit();
   }
 
-  /// Update a client balance history record & adjust client balance
+  /// Update a manual client balance history record & adjust client balance
   Future<void> updateBalanceRecord({
     required String clientId,
     required ClientBalanceRecord oldRecord,
@@ -1162,6 +1161,7 @@ class ClientInvoiceBalanceSyncService {
     DateTime? newDate,
     String? newNotes,
   }) async {
+    await _requireManualRecord(oldRecord);
     final docId = oldRecord.id.split('_').first;
     final batch = _firestore.batch();
     final historyRef = _firestore

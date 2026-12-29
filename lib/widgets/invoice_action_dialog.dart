@@ -4,7 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:printing/printing.dart';
 import '../core/theme/app_theme.dart';
-import '../core/utils/client_balance.dart';
+import '../core/utils/sales_document.dart';
 import '../features/reports/presentation/widgets/report_preview_dialog.dart';
 import '../services/whatsapp_invoice_share_service.dart';
 
@@ -45,7 +45,9 @@ class InvoiceActionDialog extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final isArabic = locale == 'ar';
-    final invoiceNumber = invoiceData['invoiceNumber']?.toString() ?? 'INV-000';
+    final document = SalesDocument(invoiceData);
+    final isReturn = document.isReturn;
+    final invoiceNumber = document.number;
     final clientOrSupplierName =
         invoiceData['clientName']?.toString() ??
         invoiceData['supplierName']?.toString() ??
@@ -55,7 +57,9 @@ class InvoiceActionDialog extends StatelessWidget {
     final isDark = Theme.of(context).brightness == Brightness.dark;
 
     final titleText =
-        isSalesInvoice
+        isReturn
+            ? (isArabic ? 'تم حفظ مرتجع المبيعات' : 'Sales Return Saved')
+            : isSalesInvoice
             ? (isArabic ? 'تم حفظ فاتورة المبيعات' : 'Sales Invoice Saved')
             : (isArabic ? 'تم حفظ فاتورة الشراء' : 'Buying Invoice Saved');
 
@@ -168,10 +172,10 @@ class InvoiceActionDialog extends StatelessWidget {
                           ),
                           if (remainingAmount > 0 || (isSalesInvoice && remainingAmount < 0))
                             Text(
-                              '${isSalesInvoice ? ClientBalance.invoiceChangeLabel(remainingAmount, isArabic: isArabic) : (isArabic ? 'المتبقي' : 'Remaining')}: \$${remainingAmount.abs().toStringAsFixed(2)}',
+                              '${isSalesInvoice ? document.remainingLabel(remainingAmount, isArabic: isArabic) : (isArabic ? 'المتبقي' : 'Remaining')}: \$${remainingAmount.abs().toStringAsFixed(2)}',
                               style: TextStyle(
                                 fontSize: 11,
-                                color: remainingAmount < 0
+                                color: document.remainingIsCredit(remainingAmount)
                                     ? AppTheme.successColor
                                     : AppTheme.dangerColor,
                               ),
@@ -197,7 +201,7 @@ class InvoiceActionDialog extends StatelessWidget {
                           isArabic ? 'مشاركة عبر واتساب' : 'Share to WhatsApp',
                       subtitle:
                           isArabic
-                              ? 'إرسال نص الفاتورة أو ملخص للعميل'
+                              ? 'إرسال نص ${isReturn ? 'المرتجع' : 'الفاتورة'} أو ملخص للعميل'
                               : 'Send text summary or file to client',
                       onTap: () => _shareToWhatsApp(context, isArabic),
                     ),
@@ -209,7 +213,10 @@ class InvoiceActionDialog extends StatelessWidget {
                       isDark: isDark,
                       icon: Icons.print_rounded,
                       iconColor: AppTheme.primaryColor,
-                      title: isArabic ? 'طباعة الفاتورة' : 'Print Invoice',
+                      title:
+                          isArabic
+                              ? 'طباعة ${isReturn ? 'المرتجع' : 'الفاتورة'}'
+                              : 'Print ${isReturn ? 'Return' : 'Invoice'}',
                       subtitle:
                           isArabic
                               ? 'طباعة ورقية مباشرة عبر الطابعة'
@@ -224,7 +231,10 @@ class InvoiceActionDialog extends StatelessWidget {
                       isDark: isDark,
                       icon: Icons.visibility_rounded,
                       iconColor: AppTheme.accentColor,
-                      title: isArabic ? 'عرض الفاتورة' : 'Display Invoice',
+                      title:
+                          isArabic
+                              ? 'عرض ${isReturn ? 'المرتجع' : 'الفاتورة'}'
+                              : 'Display ${isReturn ? 'Return' : 'Invoice'}',
                       subtitle:
                           isArabic
                               ? 'معاينة ملف PDF بالتفصيل'
@@ -370,21 +380,26 @@ class InvoiceActionDialog extends StatelessWidget {
   }
 
   void _displayInvoice(BuildContext context) {
-    final invoiceNumber = invoiceData['invoiceNumber']?.toString() ?? 'INV-000';
+    final document = SalesDocument(invoiceData);
     showDialog(
       context: context,
       builder:
           (ctx) => ReportPreviewDialog(
             title:
-                '${isSalesInvoice ? "Invoice" : "Buying_Invoice"}_$invoiceNumber',
+                '${document.isReturn
+                    ? "Return"
+                    : isSalesInvoice
+                    ? "Invoice"
+                    : "Buying_Invoice"}_${document.number}',
             buildPdf: (_) async => pdfBytes,
           ),
     );
   }
 
   void _saveToDevice(BuildContext context, bool isArabic) async {
-    final invoiceNumber = invoiceData['invoiceNumber']?.toString() ?? 'INV-000';
-    final fileName = 'Invoice_$invoiceNumber.pdf';
+    final document = SalesDocument(invoiceData);
+    final fileName =
+        '${document.isReturn ? 'Return' : 'Invoice'}_${document.number}.pdf';
 
     try {
       Directory? outputDir;

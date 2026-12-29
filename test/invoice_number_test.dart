@@ -39,8 +39,11 @@ void main() {
     return result.invoiceId;
   }
 
-  Future<String> createReturn(String number, {String client = 'client-1'}) {
-    return service.processSalesReturn(
+  Future<String> createReturn(
+    String number, {
+    String client = 'client-1',
+  }) async {
+    final result = await service.processSalesReturn(
       clientId: client,
       clientName: 'Client',
       returnNumber: number,
@@ -51,6 +54,7 @@ void main() {
       refundAmount: 0,
       returnDate: DateTime(2026, 11, 5),
     );
+    return result.invoiceId;
   }
 
   int countDocs(String collection) =>
@@ -113,7 +117,27 @@ void main() {
     expect(await numbers.suggestNext(InvoiceSequence.salesReturn), 1);
   });
 
-  test('1, 2, 3, skip 4, then 5 — suggestion continues at 6', () async {
+  test('1, 2, then 10 — the next number is 3', () async {
+    for (final n in ['1', '2', '10']) {
+      await createInvoice(n);
+    }
+    expect(await numbers.suggestNext(InvoiceSequence.salesInvoice), 3);
+  });
+
+  test('following the suggestion fills the gap, then goes past it', () async {
+    for (final n in ['1', '2', '10']) {
+      await createInvoice(n);
+    }
+    final given = <int>[];
+    for (var i = 0; i < 9; i++) {
+      final next = await numbers.suggestNext(InvoiceSequence.salesInvoice);
+      given.add(next);
+      await createInvoice('$next');
+    }
+    expect(given, [3, 4, 5, 6, 7, 8, 9, 11, 12]);
+  });
+
+  test('1, 2, 3, skip 4, then 5 — the next number is 4', () async {
     await createInvoice('1');
     expect(await numbers.suggestNext(InvoiceSequence.salesInvoice), 2);
     await createInvoice('2');
@@ -121,7 +145,7 @@ void main() {
     expect(await numbers.suggestNext(InvoiceSequence.salesInvoice), 4);
     await createInvoice('5');
 
-    expect(await numbers.suggestNext(InvoiceSequence.salesInvoice), 6);
+    expect(await numbers.suggestNext(InvoiceSequence.salesInvoice), 4);
     expect(reserved('sales_4'), isFalse);
     for (final n in [1, 2, 3, 5]) {
       expect(reserved('sales_$n'), isTrue);
@@ -135,7 +159,7 @@ void main() {
     final id = await createInvoice('4');
     expect(store.documents['sales_invoices/$id']!['invoiceNumber'], '4');
     expect(store.documents['invoice_numbers/sales_4']!['documentId'], id);
-    // Using a lower number does not move the suggestion back.
+    // The gap is filled, so the suggestion continues after the highest.
     expect(await numbers.suggestNext(InvoiceSequence.salesInvoice), 6);
   });
 
@@ -156,8 +180,7 @@ void main() {
       createInvoice('2'),
       throwsA(
         isA<DuplicateInvoiceNumberException>()
-            .having((e) => e.number, 'number', 2)
-            .having((e) => e.nextAvailable, 'nextAvailable', 3),
+            .having((e) => e.number, 'number', 2),
       ),
     );
 
@@ -210,9 +233,9 @@ void main() {
           createReturn('1'),
           throwsA(
             isA<DuplicateInvoiceNumberException>().having(
-              (e) => e.nextAvailable,
-              'nextAvailable',
-              2,
+              (e) => e.number,
+              'number',
+              1,
             ),
           ),
         );
@@ -233,6 +256,10 @@ void main() {
       );
       expect(reserved('return_3'), isFalse);
       expect(countDocs('return_invoices'), 0);
+      // Nothing was deleted, so #3 stays available as a normal number.
+      await createReturn('1');
+      await createReturn('2');
+      expect(await numbers.suggestNext(InvoiceSequence.salesReturn), 3);
       // The number can be used for the next attempt.
       await createReturn('3');
       expect(reserved('return_3'), isTrue);
@@ -279,7 +306,11 @@ void main() {
       expect(historyOf(id).map((r) => r['invoiceNumber']).toSet(), {'4'});
       expect(store.documents['invoice_numbers/sales_4']!['documentId'], id);
       expect(reserved('sales_11'), isFalse);
-      // #11 can be used again.
+      // Renumbering is not deleting: #11 is suggested when it is reached.
+      for (var n = 1; n <= 10; n++) {
+        if (n != 4) await createInvoice('$n');
+      }
+      expect(await numbers.suggestNext(InvoiceSequence.salesInvoice), 11);
       await createInvoice('11');
     });
 
@@ -290,6 +321,7 @@ void main() {
       final id = await createInvoice('2');
 
       expect(await renumberInvoice(tester, id, '1'), isFalse);
+      expect(find.textContaining('الرقم المتاح التالي: #3'), findsOneWidget);
 
       expect(store.documents['sales_invoices/$id']!['invoiceNumber'], '2');
       expect(reserved('sales_2'), isTrue);
@@ -365,6 +397,28 @@ void main() {
       expect(await numbers.suggestNext(InvoiceSequence.salesInvoice), 3);
       final newId = await createInvoice('2');
       expect(store.documents['invoice_numbers/sales_2']!['documentId'], newId);
+    });
+
+    testWidgets('1, 2, 3, delete 2 — the next number is 4', (tester) async {
+      await createInvoice('1');
+      final secondId = await createInvoice('2');
+      await createInvoice('3');
+
+      await deleteInvoice(tester, secondId);
+
+      expect(await numbers.suggestNext(InvoiceSequence.salesInvoice), 4);
+      // Returns have their own numbers and are not affected.
+      expect(await numbers.suggestNext(InvoiceSequence.salesReturn), 1);
+    });
+
+    testWidgets('1, 2, 10, delete 2 — the next number is 3', (tester) async {
+      await createInvoice('1');
+      final secondId = await createInvoice('2');
+      await createInvoice('10');
+
+      await deleteInvoice(tester, secondId);
+
+      expect(await numbers.suggestNext(InvoiceSequence.salesInvoice), 3);
     });
 
     testWidgets('keeps the history of a return with the same number', (
