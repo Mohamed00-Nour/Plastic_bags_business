@@ -84,6 +84,32 @@ void main() {
     expect(tithe.totalAllTimeTithe, 3.0);
   });
 
+  test('kilograms sold, less returns, follow the selected period', () async {
+    // 2.5 + 1.25 kg on one invoice in September; 4 kg returned in October.
+    store.documents['sales_invoices/i2'] = {
+      'items': [
+        {'productId': 'p1', 'quantity': 2.5, 'price': 10.0},
+        {'productId': 'p2', 'quantity': '1.25', 'price': 10.0},
+      ],
+      'totalAmount': 37.5,
+      'date': Timestamp.fromDate(DateTime(2026, 9, 3)),
+      'createdAt': november,
+    };
+    addReturn(4);
+
+    expect((await dashboard(all)).totalKgSold, 9.75);
+    Future<double> month(int m) async =>
+        (await dashboard(
+          DashboardCustomRangeChanged(
+            start: DateTime(2026, m),
+            end: DateTime(2026, m, 28),
+          ),
+        )).totalKgSold;
+    expect(await month(9), 3.75);
+    expect(await month(10), 6.0);
+    expect(await month(11), 0.0);
+  });
+
   test('invoices and returns count in the month of their own date', () async {
     addReturn(5, date: Timestamp.fromDate(DateTime(2026, 9, 3)));
 

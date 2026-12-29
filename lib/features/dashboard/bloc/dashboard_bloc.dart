@@ -107,6 +107,7 @@ class DashboardBloc extends Bloc<DashboardEvent, DashboardState> {
       final mfgExpensesSnap = results[7];
 
       double totalSalesRevenue = 0.0;
+      double totalKgSold = 0.0;
       double totalCashCollected = 0.0;
       double totalPurchasesAmount = 0.0;
       double totalReturnsAmount = 0.0;
@@ -155,6 +156,7 @@ class DashboardBloc extends Bloc<DashboardEvent, DashboardState> {
             final price = _toDouble(item['unitPrice'] ?? item['price']);
             final cost = _toDouble(item['costPrice'] ?? productCostMap[item['productId']?.toString()]);
             totalProfit += qty * (price - cost);
+            totalKgSold += qty;
           }
         }
 
@@ -235,6 +237,9 @@ class DashboardBloc extends Bloc<DashboardEvent, DashboardState> {
         final total = _toDouble(data['totalAmount'] ?? data['netTotal']);
         totalReturnsAmount += total;
         totalReturnsLostProfit += returnLostProfit(data, productCostMap);
+        for (final item in (data['items'] as List?) ?? const []) {
+          if (item is Map) totalKgSold -= _toDouble(item['quantity']);
+        }
         // Cash paid back to the client.
         totalCashCollected -= _toDouble(data['paidAmount']);
       }
@@ -293,6 +298,7 @@ class DashboardBloc extends Bloc<DashboardEvent, DashboardState> {
       emit(
         DashboardLoaded(
           totalSalesRevenue: totalSalesRevenue,
+          totalKgSold: totalKgSold,
           totalCashCollected: totalCashCollected,
           totalPurchasesAmount: totalPurchasesAmount,
           totalReturnsAmount: totalReturnsAmount,

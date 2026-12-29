@@ -226,6 +226,16 @@ class _DashboardScreenState extends State<DashboardScreen> {
                     StatsCard(
                       title:
                           isArabic
+                              ? 'صافي الكمية المباعة'
+                              : 'Net Quantity Sold',
+                      value:
+                          '${NumberFormat('#,##0.##').format(state.totalKgSold)} ${l10n.mfgKg}',
+                      icon: Icons.scale_rounded,
+                      color: Colors.indigo,
+                    ),
+                    StatsCard(
+                      title:
+                          isArabic
                               ? 'إجمالي المقبوضات النقدية'
                               : 'Cash Collected',
                       value: currencyFormat.format(state.totalCashCollected),

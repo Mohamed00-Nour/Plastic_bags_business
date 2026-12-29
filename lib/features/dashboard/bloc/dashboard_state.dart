@@ -14,6 +14,10 @@ class DashboardLoading extends DashboardState {}
 
 class DashboardLoaded extends DashboardState {
   final double totalSalesRevenue;
+
+  /// Weight sold in the period minus the weight returned in it. Product
+  /// quantities are in kg.
+  final double totalKgSold;
   final double totalCashCollected;
   final double totalPurchasesAmount;
   final double totalReturnsAmount;
@@ -36,6 +40,7 @@ class DashboardLoaded extends DashboardState {
 
   const DashboardLoaded({
     required this.totalSalesRevenue,
+    required this.totalKgSold,
     required this.totalCashCollected,
     required this.totalPurchasesAmount,
     required this.totalReturnsAmount,
@@ -60,6 +65,7 @@ class DashboardLoaded extends DashboardState {
   @override
   List<Object?> get props => [
         totalSalesRevenue,
+        totalKgSold,
         totalCashCollected,
         totalPurchasesAmount,
         totalReturnsAmount,
